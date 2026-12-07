@@ -1,3 +1,6 @@
 {
-  "extensions": ["es/mangasin"]
+  "extensions": [
+    "es/mangasin",
+    "all/mangaball"
+  ]
 }
