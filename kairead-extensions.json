@@ -1,6 +1,7 @@
 {
   "extensions": [
     "es/mangasin",
-    "all/mangaball"
+    "all/mangaball",
+    "es/inventariooculto"
   ]
 }
