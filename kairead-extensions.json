@@ -2,6 +2,7 @@
   "extensions": [
     "es/mangasin",
     "all/mangaball",
-    "es/inventariooculto"
+    "es/inventariooculto",
+    "all/mangafire"
   ]
 }

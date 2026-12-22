@@ -19,6 +19,7 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferences
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonElement
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -40,9 +41,11 @@ abstract class MangaFire :
             else -> lang
         }
 
+    private val baseUrlHost get() = baseUrl.toHttpUrl().host
+
     override fun OkHttpClient.Builder.configureClient() = apply {
-        rateLimit(2)
-        addInterceptor(VrfSigner().interceptor())
+        rateLimit(2) { it.host == baseUrlHost }
+        addInterceptor(VrfSigner { client }.interceptor())
         addInterceptor(ChallengeSolverInterceptor({ client.cookieJar }, { solveCaptcha }))
     }
 
@@ -53,7 +56,7 @@ abstract class MangaFire :
     private val preferences = getPreferences()
 
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val url = "$baseUrl/api/titles".toHttpUrl().newBuilder().apply {
+        val url = "$baseUrl/api/v2/titles".toHttpUrl().newBuilder().apply {
             addQueryParameter("order[views_30d]", "desc")
             addQueryParameter("languages[]", langCode)
             addQueryParameter("page", page.toString())
@@ -64,7 +67,7 @@ abstract class MangaFire :
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val url = "$baseUrl/api/titles".toHttpUrl().newBuilder().apply {
+        val url = "$baseUrl/api/v2/titles".toHttpUrl().newBuilder().apply {
             addQueryParameter("order[chapter_updated_at]", "desc")
             addQueryParameter("languages[]", langCode)
             addQueryParameter("page", page.toString())
@@ -76,33 +79,28 @@ abstract class MangaFire :
 
     private fun parseMangaList(response: Response): MangasPage {
         val data = response.parseAs<ApiResponse<MangaDto>>()
-        val mangas = data.items.map { it.toSManga() }
-        return MangasPage(mangas, data.meta?.hasNext ?: false)
+        val mangas = data.data.map { it.toSManga() }
+        return MangasPage(mangas, data.meta?.hasMore ?: false)
     }
 
-    private val authorIdCache = object : LinkedHashMap<String, String?>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String?>?) = size > 20
+    private val authorTagCache = object : LinkedHashMap<String, TagDto?>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TagDto?>?) = size > 20
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val authorQuery = filters.firstInstanceOrNull<AuthorFilter>()?.state.orEmpty().trim()
-        var authorId: String? = null
 
-        if (authorQuery.isNotBlank()) {
-            authorId = authorIdCache.getOrPut(authorQuery) {
-                val tagUrl = "$baseUrl/api/tags".toHttpUrl().newBuilder().apply {
-                    addQueryParameter("keyword", authorQuery)
+        val authorTag = authorQuery.takeIf { it.isNotBlank() }?.let { keyword ->
+            authorTagCache.getOrPut(keyword) {
+                val tagUrl = "$baseUrl/api/v2/tags".toHttpUrl().newBuilder().apply {
+                    addQueryParameter("keyword", keyword)
                 }.build()
                 val tags = client.get(tagUrl, Fetch.XHR).parseAs<TagResponse>()
-                tags.data.firstOrNull { it.type == "author" || it.type == "artist" }?.id?.toString()
-            }
-
-            if (authorId == null) {
-                return MangasPage(emptyList(), false)
-            }
+                tags.data.firstOrNull { it.type == "author" || it.type == "artist" }
+            } ?: return MangasPage(emptyList(), false)
         }
 
-        val url = "$baseUrl/api/titles".toHttpUrl().newBuilder().apply {
+        val url = "$baseUrl/api/v2/titles".toHttpUrl().newBuilder().apply {
             if (query.isNotBlank()) {
                 addQueryParameter("keyword", query.trim())
             }
@@ -110,8 +108,8 @@ abstract class MangaFire :
             addQueryParameter("page", page.toString())
             addQueryParameter("limit", "50")
 
-            if (authorId != null) {
-                addQueryParameter("authors[]", authorId)
+            if (authorTag != null) {
+                addQueryParameter(if (authorTag.type == "artist") "artists[]" else "authors[]", authorTag.id.toString())
             }
 
             filters
@@ -123,7 +121,7 @@ abstract class MangaFire :
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.size < 2) return null
+        if (url.host != baseUrlHost || url.pathSegments.size < 2) return null
         return fetchMangaDetails(getHid(url.pathSegments[1])).apply { initialized = true }
     }
 
@@ -136,25 +134,26 @@ abstract class MangaFire :
         val hid = getHid(manga.url)
 
         return SMangaUpdate(
-            manga = { if (fetchDetails) fetchMangaDetails(hid) else manga },
-            chapters = { if (fetchChapters) fetchChapters(hid, manga.url) else chapters },
+            manga = { if (fetchDetails) fetchMangaDetails(hid).apply { url = manga.url } else manga },
+            chapters = { if (fetchChapters) fetchChapters(hid, manga.url, chapters) else chapters },
         )
     }
 
-    private suspend fun fetchMangaDetails(hid: String): SManga = client.get("$baseUrl/api/titles/$hid", Fetch.XHR).parseAs<MangaDetailsResponse>().data.toSManga()
+    private suspend fun fetchMangaDetails(hid: String): SManga = client.get("$baseUrl/api/v2/titles/$hid", Fetch.XHR).parseAs<MangaDetailsResponse>().data.toSManga()
 
-    private suspend fun fetchChapters(hid: String, mangaUrl: String): List<SChapter> {
+    private suspend fun fetchChapters(hid: String, mangaUrl: String, previous: List<SChapter>): List<SChapter> {
         if (showAsVolumes) {
-            val volumes = client.get("$baseUrl/api/titles/$hid/volumes", Fetch.XHR).parseAs<ApiResponse<VolumeDto>>().items
-                .filter { it.language == langCode }
-            if (volumes.isNotEmpty()) return volumes.map { it.toSChapter(mangaUrl) }
+            val volumes = fetchAllPages("$baseUrl/api/v2/titles/$hid/volumes") { it.parseAs<ApiResponse<VolumeDto>>() }
+            if (volumes.isNotEmpty()) return preserveChapterUrls(volumes.map { it.toSChapter(mangaUrl) }, previous)
         }
 
-        val chapters = fetchAllChapters(hid).map { it.toSChapter(mangaUrl, langCode) }
+        val chapters = fetchAllPages("$baseUrl/api/v2/titles/$hid/chapters") { it.parseAs<ApiResponse<ChapterDto>>() }
+            .map { it.toSChapter(mangaUrl, langCode) }
 
-        if (!mergeChapters) return chapters
+        val preserved = preserveChapterUrls(chapters, previous)
+        if (!mergeChapters) return preserved
 
-        return chapters
+        return preserved
             .sortedBy { chapter ->
                 val isOfficial = chapter.scanlator == "official"
                 if (preferOfficial) !isOfficial else isOfficial
@@ -163,60 +162,125 @@ abstract class MangaFire :
             .sortedByDescending { it.chapter_number }
     }
 
-    private suspend fun fetchAllChapters(hid: String): List<ChapterDto> = coroutineScope {
-        fun url(page: Int) = "$baseUrl/api/titles/$hid/chapters".toHttpUrl().newBuilder()
+    private suspend fun <T> fetchAllPages(endpoint: String, parse: (Response) -> ApiResponse<T>): List<T> = coroutineScope {
+        fun url(page: Int) = endpoint.toHttpUrl().newBuilder()
             .addQueryParameter("language", langCode)
-            .addQueryParameter("sort", "number")
             .addQueryParameter("order", "desc")
             .addQueryParameter("page", page.toString())
             .addQueryParameter("limit", "200")
+            .addQueryParameter("with_total", "1")
             .build()
 
-        val first = client.get(url(1), Fetch.XHR).parseAs<ApiResponse<ChapterDto>>()
+        val first = parse(client.get(url(1), Fetch.XHR))
         val rest = (2..(first.meta?.lastPage ?: 1)).map { page ->
-            async { client.get(url(page), Fetch.XHR).parseAs<ApiResponse<ChapterDto>>().items }
+            async { parse(client.get(url(page), Fetch.XHR)).data }
         }
-        first.items + rest.awaitAll().flatten()
+        first.data + rest.awaitAll().flatten()
     }
+
+    // Existing entries store a web path. Keep it when a chapter can be identified unambiguously.
+    private fun preserveChapterUrls(current: List<SChapter>, previous: List<SChapter>): List<SChapter> {
+        val oldByKey = previous.groupBy(::chapterKey)
+        val newByKey = current.groupBy(::chapterKey)
+        return current.map { chapter ->
+            val key = chapterKey(chapter)
+            if (newByKey[key]?.size == 1) {
+                oldByKey[key]?.singleOrNull()?.let { old ->
+                    val oldId = old.url.substringAfterLast("/").substringBefore("-chapter-")
+                    if (oldId.toLongOrNull() != null) chapter.url = old.url
+                }
+            }
+            chapter
+        }
+    }
+
+    private fun chapterKey(chapter: SChapter): Triple<Boolean, Float, String> {
+        val volume = "/volume/" in chapter.url
+        val number = if (volume) {
+            chapter.chapter_number
+        } else {
+            chapter.url.substringAfterLast("-chapter-").substringBefore("-").toFloatOrNull() ?: chapter.chapter_number
+        }
+        val release = if (volume) "" else chapter.scanlator.orEmpty().let { if (it == "Unknown") "" else it }
+        return Triple(volume, number, release)
+    }
+
+    override val supportsRelatedMangas = true
 
     override val supportRelatedMangasBySearch = true
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val segments = getChapterUrl(chapter).toHttpUrl().pathSegments
-        val last = segments.last()
+    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
+        val url = "$baseUrl/api/v2/titles/${getHid(manga.url)}/recommendations".toHttpUrl().newBuilder().apply {
+            addQueryParameter("languages[]", langCode)
+            addQueryParameter("page", "1")
+            addQueryParameter("limit", "30")
+            ContentRatingFilter(contentRating).addToUri(this)
+        }.build()
+        return client.get(url, Fetch.XHR).parseAs<ApiResponse<MangaDto>>().data.map { it.toSManga() }
+    }
 
-        val url = if (segments.contains("volume")) {
-            "$baseUrl/api/volumes/$last"
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val volume = "/volume/" in chapter.url
+        val last = chapter.url.substringAfterLast("/")
+        val storedId = if (volume) last else last.substringBefore("-chapter-")
+        val endpoint = if (volume) "volumes" else "chapters"
+        val chapterId = if (storedId.toLongOrNull() == null) {
+            storedId
         } else {
-            val chapterId = last.substringBefore("-").toLongOrNull() ?: error("Refresh manga")
-            "$baseUrl/api/chapters/$chapterId"
+            val mangaUrl = chapter.url.substringBeforeLast("/").removeSuffix("/volume")
+            val hid = getHid(mangaUrl)
+            val candidates = if (volume) {
+                fetchAllPages("$baseUrl/api/v2/titles/$hid/volumes") { it.parseAs<ApiResponse<VolumeDto>>() }
+                    .map { it.toSChapter(mangaUrl) }
+            } else {
+                fetchAllPages("$baseUrl/api/v2/titles/$hid/chapters") { it.parseAs<ApiResponse<ChapterDto>>() }
+                    .map { it.toSChapter(mangaUrl, langCode) }
+            }
+            val replacement = candidates.singleOrNull { chapterKey(it) == chapterKey(chapter) }
+                ?: error("Refresh manga: chapter could not be matched")
+            val replacementLast = replacement.url.substringAfterLast("/")
+            if (volume) replacementLast else replacementLast.substringBefore("-chapter-")
         }
 
-        val data = client.get(url, Fetch.XHR).parseAs<PagesResponse>()
-        return data.data.pages.mapIndexed { index, page ->
+        val data = client.get("$baseUrl/api/v2/$endpoint/$chapterId", Fetch.XHR).parseAs<PagesResponse>()
+        return data.data.pages.items.mapIndexed { index, page ->
             Page(index, imageUrl = page.url)
         }
     }
 
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        ContentRatingFilter(contentRating),
-        Filter.Separator(),
-        TypeFilter(),
-        Filter.Separator(),
-        GenreModeFilter(),
-        GenreFilter(),
-        Filter.Separator(),
-        ThemeFilter(),
-        Filter.Separator(),
-        StatusFilter(),
-        Filter.Separator(),
-        AuthorFilter(),
-        YearFromFilter(),
-        YearToFilter(),
-        MinChapterFilter(),
-        Filter.Separator(),
-        SortFilter(),
-    )
+    override val supportsFilterFetching = true
+
+    override suspend fun fetchFilterData(): JsonElement = client.get("$baseUrl/api/v2/filter-options", Fetch.XHR)
+        .parseAs<FilterOptionsResponse>().data.toJsonElement()
+
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val options = data?.parseAs<FilterOptionsDto>()
+        return FilterList(
+            buildList<Filter<*>> {
+                add(ContentRatingFilter(contentRating))
+                add(Filter.Separator())
+                add(TypeFilter())
+                add(Filter.Separator())
+                if (options != null) {
+                    add(GenreModeFilter())
+                    add(GenreFilter(options.genres))
+                    add(Filter.Separator())
+                    add(ThemeFilter(options.themes))
+                    add(Filter.Separator())
+                    add(DemographicFilter(options.demographics))
+                    add(Filter.Separator())
+                }
+                add(StatusFilter())
+                add(Filter.Separator())
+                add(AuthorFilter())
+                add(YearFromFilter())
+                add(YearToFilter())
+                add(MinChapterFilter())
+                add(Filter.Separator())
+                add(SortFilter())
+            },
+        )
+    }
 
     private fun getHid(url: String): String {
         val lastPart = url.removeSuffix("/").substringAfterLast("/")
