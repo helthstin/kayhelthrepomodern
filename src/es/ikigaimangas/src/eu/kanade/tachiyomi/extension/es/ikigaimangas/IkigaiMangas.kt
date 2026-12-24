@@ -14,6 +14,7 @@ import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
+import keiyoushi.utils.WebViewTimeoutException
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.parseAs
@@ -36,6 +37,8 @@ import java.text.Normalizer
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 @Source
 abstract class IkigaiMangas : KeiSource() {
@@ -238,10 +241,68 @@ abstract class IkigaiMangas : KeiSource() {
         date_upload = dateFormat.tryParseDate(dateString)
     }
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
+    // Parallel chapter loads share one reader session.
+    private val readerMutex = Mutex()
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> = readerMutex.withLock {
+        val pages = fetchPageUrls(chapter) ?: run {
+            requestReaderPass(getChapterUrl(chapter))
+            checkNotNull(fetchPageUrls(chapter)) { LOCKED_PAGES_ERROR }
+        }
+        check(pages.isNotEmpty()) { "No se encontraron páginas en el capítulo" }
+        pages.mapIndexed { i, url -> Page(i, imageUrl = url) }
+    }
+
+    private suspend fun fetchPageUrls(chapter: SChapter): List<String>? {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        return document.select("section div > img").mapIndexed { i, element ->
-            Page(i, imageUrl = element.attr("abs:src"))
+        if (document.selectFirst(LOCKED_PAGES_AREA) != null) return null
+        return document.select("main img[alt^=Página]").map { it.absUrl("src") }.filter { it.isNotBlank() }
+    }
+
+    private suspend fun requestReaderPass(url: String) {
+        try {
+            runWebView<Unit>(timeout = 60.seconds) {
+                userAgent = headers["User-Agent"].orEmpty()
+
+                var shown = false
+                var challengedSince: TimeMark? = null
+                var challengeShown = false
+                poll {
+                    evaluateJs(
+                        """
+                            (() => {
+                                if (document.readyState === "loading") return "loading";
+                                if (!document.querySelector("main")) return window._cf_chl_opt ? "challenge" : "loading";
+                                const rest = document.querySelector("$LOCKED_PAGES_AREA");
+                                if (!rest) return document.querySelector("main img[alt^=Página]") ? "unlocked" : "loading";
+                                return rest.querySelector(".loading-spinner") ? "loading" : "check";
+                            })()
+                        """.trimIndent(),
+                    ) { state ->
+                        when (state.parseAs<String?>()) {
+                            "unlocked" -> resolve(Unit)
+                            "loading" -> {
+                                challengedSince = null
+                                challengeShown = false
+                                hideFromUser()
+                            }
+                            "challenge" -> if (!challengeShown) {
+                                val since = challengedSince ?: TimeSource.Monotonic.markNow().also { challengedSince = it }
+                                if (since.elapsedNow() >= 5.seconds) challengeShown = showToUser()
+                            }
+                            "check" -> if (showToUser(CHECK_AREA)) {
+                                shown = true
+                            } else if (!shown) {
+                                reject(Exception(LOCKED_PAGES_ERROR))
+                            }
+                        }
+                    }
+                }
+
+                loadUrl(url)
+            }
+        } catch (e: WebViewTimeoutException) {
+            throw Exception(LOCKED_PAGES_ERROR, e)
         }
     }
 
@@ -323,6 +384,9 @@ abstract class IkigaiMangas : KeiSource() {
     companion object {
         private const val DOMAIN_URL = "https://ikigaimangas.com"
         private const val PAGE_SIZE = 20
+        private const val LOCKED_PAGES_AREA = "section[aria-label='Resto del capítulo']"
+        private const val CHECK_AREA = "$LOCKED_PAGES_AREA > div:last-child"
+        private const val LOCKED_PAGES_ERROR = "Abre el capítulo en WebView y completa la verificación del sitio"
         private val DIACRITICS_REGEX = Regex("""\p{Mn}+""")
     }
 }
