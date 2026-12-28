@@ -63,8 +63,8 @@ abstract class IkigaiMangas : KeiSource() {
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val latestUrl = baseUrl.toHttpUrl().newBuilder()
-            .addQueryParameter("pagina", page.toString())
+        val latestUrl = "$baseUrl/nuevos-capitulos/".toHttpUrl().newBuilder()
+            .apply { if (page > 1) addQueryParameter("pagina", page.toString()) }
             .build()
         val document = client.get(latestUrl, Fetch.DOCUMENT).asJsoup()
 
