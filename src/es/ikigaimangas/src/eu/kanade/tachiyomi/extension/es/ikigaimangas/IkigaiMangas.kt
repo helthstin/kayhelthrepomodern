@@ -68,14 +68,15 @@ abstract class IkigaiMangas : KeiSource() {
             .build()
         val document = client.get(latestUrl, Fetch.DOCUMENT).asJsoup()
 
-        val mangaList = document.select("section[aria-labelledby=new-chapters-heading] > ul.grid:last-of-type a.card").map { element ->
+        // The pinned series are in the normal list too.
+        val mangaList = document.select("section[aria-labelledby=new-chapters-heading] > ul > li > a:not(:has(.ph--push-pin-fill))").map { element ->
             SManga.create().apply {
                 thumbnail_url = element.selectFirst("img")?.attr("abs:src")
-                title = element.selectFirst(".card-body .card-title")!!.text()
+                title = checkNotNull(element.selectFirst("h2, h3")) { "No se encontró el título de la serie" }.text()
                 url = element.seriesSlug()
             }
         }
-        val hasNextPage = document.selectFirst("nav[aria-label=pagination] > a:last-child:not([class*=btn-disabled])") != null
+        val hasNextPage = document.selectFirst("nav[aria-label=Paginación] > a:last-child:not([class*=btn-disabled])") != null
         return MangasPage(mangaList, hasNextPage)
     }
 
@@ -115,14 +116,14 @@ abstract class IkigaiMangas : KeiSource() {
 
         val document = client.get(searchUrl.build(), Fetch.DOCUMENT).asJsoup()
 
-        val mangaList = document.select("section[aria-labelledby=archive-heading] > ul.grid a.card").map { element ->
+        val mangaList = document.select("section[aria-labelledby=archive-heading] > ul > li > a").map { element ->
             SManga.create().apply {
                 thumbnail_url = element.selectFirst("img")?.attr("abs:src")
-                title = element.selectFirst("h3")!!.text()
+                title = checkNotNull(element.selectFirst("h2, h3")) { "No se encontró el título de la serie" }.text()
                 url = element.seriesSlug()
             }
         }
-        val hasNextPage = document.selectFirst("nav[aria-label=pagination] > a:last-child:not([class*=btn-disabled])") != null
+        val hasNextPage = document.selectFirst("nav[aria-label=Paginación] > a:last-child:not([class*=btn-disabled])") != null
         return MangasPage(mangaList, hasNextPage)
     }
 
@@ -175,13 +176,13 @@ abstract class IkigaiMangas : KeiSource() {
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
-        val mainContent = document.selectFirst("main")!!
+        val mainContent = checkNotNull(document.selectFirst("main")) { "No se encontraron los detalles de la serie" }
         val updatedManga = SManga.create().apply {
-            title = mainContent.selectFirst(".card-body .card-title")!!.text()
-            thumbnail_url = mainContent.selectFirst("article.card figure > img")?.attr("abs:src")
-            description = mainContent.selectFirst(".card-body > p")?.text()
-            status = parseStatus(mainContent.selectFirst("figure > ul a[href*=?estados]")?.text())
-            genre = mainContent.select(".card-body > ul > li > a[href*=?generos]").joinToString { it.text() }
+            title = checkNotNull(mainContent.selectFirst("article h1")) { "No se encontró el título de la serie" }.text()
+            thumbnail_url = mainContent.selectFirst("article img[alt^=Portada]")?.attr("abs:src")
+            description = mainContent.selectFirst("article h1 ~ p")?.text()
+            status = parseStatus(mainContent.selectFirst("article a[href*=?estados]")?.text())
+            genre = mainContent.select("article a[href*=?generos]").joinToString { it.text() }
         }
 
         if (!fetchChapters) {
@@ -192,13 +193,12 @@ abstract class IkigaiMangas : KeiSource() {
         }
 
         val firstPageChapters = document
-            .select("section.card > ul.grid a.card")
+            .select("section > ul > li > a[href^=/capitulo/]")
             .map(::chapterFromElement)
 
-        val lastPage = document.select("nav[aria-label=pagination] > a[q:key^=page-]").lastOrNull()
-            ?.attr("q:key")?.let {
-                it.substringAfter("-").toIntOrNull()
-            } ?: 1
+        val lastPage = document.select("nav[aria-label=Paginación] > a[href*=pagina=]")
+            .mapNotNull { it.absUrl("href").toHttpUrl().queryParameter("pagina")?.toIntOrNull() }
+            .maxOrNull() ?: 1
 
         val remainingChapters = coroutineScope {
             (2..lastPage).map { page ->
@@ -210,7 +210,7 @@ abstract class IkigaiMangas : KeiSource() {
                         .build()
 
                     client.get(url, Fetch.DOCUMENT).asJsoup()
-                        .select("section.card > ul.grid a.card")
+                        .select("section > ul > li > a[href^=/capitulo/]")
                         .map(::chapterFromElement)
                 }
             }.awaitAll()
@@ -236,7 +236,7 @@ abstract class IkigaiMangas : KeiSource() {
 
     private fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         setUrlWithoutDomain(element.attr("abs:href"))
-        name = element.selectFirst(".card-body .card-title")!!.text()
+        name = checkNotNull(element.selectFirst("h3")) { "No se encontró el título del capítulo" }.text()
         val dateString = element.selectFirst("time")?.attr("datetime")?.substringBeforeLast("(")?.trim()
         date_upload = dateFormat.tryParseDate(dateString)
     }
