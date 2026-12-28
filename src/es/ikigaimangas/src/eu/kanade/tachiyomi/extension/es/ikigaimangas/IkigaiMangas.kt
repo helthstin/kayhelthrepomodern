@@ -69,14 +69,14 @@ abstract class IkigaiMangas : KeiSource() {
         val document = client.get(latestUrl, Fetch.DOCUMENT).asJsoup()
 
         // The pinned series are in the normal list too.
-        val mangaList = document.select("section[aria-labelledby=new-chapters-heading] > ul > li > a:not(:has(.ph--push-pin-fill))").map { element ->
+        val mangaList = document.select("section[aria-labelledby=chapters-heading] ul > li > a[href^=/series/]:not(:has(.ph--push-pin-fill))").map { element ->
             SManga.create().apply {
                 thumbnail_url = element.selectFirst("img")?.attr("abs:src")
                 title = checkNotNull(element.selectFirst("h2, h3")) { "No se encontró el título de la serie" }.text()
                 url = element.seriesSlug()
             }
         }
-        val hasNextPage = document.selectFirst("nav[aria-label=Paginación] > a:last-child:not([class*=btn-disabled])") != null
+        val hasNextPage = document.selectFirst("section[aria-labelledby=chapters-heading] nav[aria-label=Paginación] > a:last-child:not([class*=btn-disabled])") != null
         return MangasPage(mangaList, hasNextPage)
     }
 
