@@ -5,7 +5,7 @@ plugins {
 }
 
 keiyoushi {
-    name = "Lmtos"
+    name = "Nanase Project"
     versionCode = 6
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
