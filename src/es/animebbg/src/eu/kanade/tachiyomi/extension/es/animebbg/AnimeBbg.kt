@@ -8,7 +8,6 @@ import eu.kanade.tachiyomi.source.model.SManga
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
-import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.MarkdownDescription
@@ -17,7 +16,6 @@ import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.textOrNull
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.json.JsonElement
-import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
@@ -45,8 +43,6 @@ abstract class AnimeBbg : KeiSource() {
                 group.checked.forEach { addQueryParameter("${group.parameter}[]", it) }
             }
             addQueryParameter("order", filters.firstInstanceOrNull<SortFilter>()?.value ?: "follows")
-            // Works for adults are only searched with this, once the site's +18 switch is on
-            addQueryParameter("adult", "1")
             addQueryParameter("page", page.toString())
         }.build()
         return parseList(getDocument(url))
@@ -153,21 +149,8 @@ abstract class AnimeBbg : KeiSource() {
         scanlator = selectFirst(".abbgChRow-secondary a[href*=/grupos/]")?.textOrNull()
     }
 
-    // The site hides works for adults until its +18 switch is on, which it keeps in the session:
-    // turn it on as its age question does, then load the page again
-    private suspend fun getDocument(url: HttpUrl): Document {
-        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-        if (document.selectFirst("form.abbg18[data-encendido=0]") == null) return document
-        val token = client.cookieJar.loadForRequest(url).firstOrNull { it.name == "xf_csrf" }?.value ?: return document
-        val body = FormBody.Builder()
-            .add("_xfToken", token)
-            .add("accion", "encender")
-            .add("confirmar", "1")
-            .add("_xfResponseType", "json")
-            .build()
-        client.post("$baseUrl/obras/contenido-adulto/", headers, Fetch.XHR, body).close()
-        return client.get(url, Fetch.DOCUMENT).asJsoup()
-    }
+    // Respect the site's content visibility and access settings.
+    private suspend fun getDocument(url: HttpUrl): Document = client.get(url, Fetch.DOCUMENT).asJsoup()
 
     private fun isSiteUrl(url: HttpUrl) = url.host.removePrefix("www.") == baseUrl.toHttpUrl().host
 
