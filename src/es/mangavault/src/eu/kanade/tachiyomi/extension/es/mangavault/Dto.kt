@@ -29,7 +29,10 @@ class MangaDto(
 }
 
 @Serializable
-class ChapterListProps(
+class SeriesChaptersProps(val chaptersToken: String)
+
+@Serializable
+class ChapterListResponse(
     val chapters: List<ChapterDto>,
 )
 
@@ -50,8 +53,14 @@ class ChapterDto(
 
 @Serializable
 class ReaderProps(
-    val imageUrls: List<String>,
+    val readerToken: String,
 )
+
+@Serializable
+class ReaderPages(val pages: List<String>)
+
+@Serializable
+class ApiError(val error: String)
 
 @Serializable
 class ExplorerProps(
