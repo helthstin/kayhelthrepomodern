@@ -27,6 +27,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -257,9 +258,9 @@ abstract class MangoLibreria : KeiSource() {
         return emptyList()
     }
 
-    private suspend fun readerData(url: String): JsonObject {
+    private suspend fun readerData(url: HttpUrl): JsonObject {
         val site = baseUrl.toHttpUrl()
-        var current = url.toHttpUrl()
+        var current = url
         repeat(4) {
             val response = client.get(current, Fetch.XHR).parseAs<JsonObject>()
             val location = response.getStringOrNull("location") ?: return response
