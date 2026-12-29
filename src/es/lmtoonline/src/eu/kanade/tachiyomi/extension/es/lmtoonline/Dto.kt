@@ -14,11 +14,6 @@ class MangaList(
 )
 
 @Serializable
-class MangaDetails(
-    val manga: Manga,
-)
-
-@Serializable
 class Manga(
     val slug: String,
     val title: String,
@@ -62,26 +57,35 @@ class Manga(
 }
 
 @Serializable
-class ChapterList(
+class MangaPage(
+    val slug: String? = null,
+    val manga: Manga? = null,
+    val description: String? = null,
     val chapters: List<Chapter>,
-    val manga: Manga,
 )
 
 @Serializable
 class Chapter(
     private val slug: String,
     private val number: Float,
-    private val createdAt: String,
-    val pages: List<String>? = emptyList(),
+    private val createdAt: String? = null,
+    private val publishedAt: String? = null,
+    private val title: String? = null,
+    private val scan: String? = null,
+    private val groupNames: List<String>? = null,
 ) {
     fun toSChapter(mangaSlug: String) = SChapter.create().apply {
         url = "$mangaSlug/$slug"
-        name = "Cap. ${number.toString().removeSuffix(".0")}"
-        date_upload = Instant.tryParse(createdAt)
+        val chapterNumber = number.toString().removeSuffix(".0")
+        name = "Cap. $chapterNumber"
+        this@Chapter.title?.takeIf { it.isNotBlank() && it != "Capítulo $chapterNumber" && it != name }?.let { name += ": $it" }
+        chapter_number = number
+        date_upload = Instant.tryParse(publishedAt ?: createdAt)
+        scanlator = scan ?: groupNames?.joinToString()
     }
 }
 
 @Serializable
-class ChapterPages(
-    val chapter: Chapter,
+class ReaderDto(
+    val pages: List<String>,
 )

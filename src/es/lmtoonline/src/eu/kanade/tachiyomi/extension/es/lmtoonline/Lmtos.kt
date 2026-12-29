@@ -14,9 +14,13 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.textOrNull
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import org.jsoup.nodes.Document
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -60,22 +64,62 @@ abstract class Lmtos : KeiSource() {
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
 
-        val details = document.extractNextJs<MangaDetails>()!!.manga.toSManga()
+        val page = document.extractNextJs<MangaPage> { element ->
+            element is JsonObject && "chapters" in element && ("slug" in element || "manga" in element)
+        } ?: throw Exception("No se pudo cargar la ficha de la serie")
 
-        val chapterList = document.extractNextJs<ChapterList>()?.let { result ->
-            val mangaSlug = result.manga.slug
-            result.chapters.map { it.toSChapter(mangaSlug) }
-        }.orEmpty()
+        val details = if (fetchDetails) {
+            page.manga?.toSManga() ?: document.toMangaDetails(manga, page.description)
+        } else {
+            manga
+        }
+        val chapterList = if (fetchChapters) {
+            page.chapters.map { it.toSChapter(manga.url) }
+        } else {
+            chapters
+        }
 
         return SMangaUpdate(details, chapterList)
     }
 
+    private fun Document.toMangaDetails(manga: SManga, synopsis: String?) = SManga.create().apply {
+        url = manga.url
+        title = selectFirst("h1")?.textOrNull() ?: manga.title
+        description = synopsis ?: selectFirst("meta[name=description]")?.attr("content") ?: manga.description
+        thumbnail_url = selectFirst("img[alt^='Portada de ']")?.absUrl("src")
+            ?.takeIf { it.isNotBlank() } ?: manga.thumbnail_url
+        author = getDetail("Autor") ?: manga.author
+        artist = getDetail("Dibujante") ?: manga.artist
+        genre = (
+            listOfNotNull(getDetail("Tipo")) + select("a[href^=/genero/]").map { it.text() }
+            ).distinct().joinToString().takeIf { it.isNotBlank() } ?: manga.genre
+        status = when (getDetail("Estado")) {
+            "En emisión", "En curso" -> SManga.ONGOING
+            "Finalizado", "Completado" -> SManga.COMPLETED
+            "Pausado" -> SManga.ON_HIATUS
+            "Cancelado" -> SManga.CANCELLED
+            else -> manga.status
+        }
+        initialized = true
+    }
+
+    private fun Document.getDetail(label: String) = select("dt")
+        .firstOrNull { it.text() == label }?.nextElementSibling()?.textOrNull()
+
     override fun getChapterUrl(chapter: SChapter) = "$baseUrl/manga/${chapter.url}"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val result = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup().extractNextJs<ChapterPages>() ?: return emptyList()
-        return result.chapter.pages.orEmpty().mapIndexed { index, url ->
-            Page(index, imageUrl = url)
+        val url = getChapterUrl(chapter).toHttpUrl()
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
+        // Chapter URLs without a scan may redirect to the series when there are multiple versions.
+        // Follow the public chapter link in that case, keeping the stored URL stable.
+        val reader = document.extractNextJs<ReaderDto>() ?: document.select("li[id^=chapter-] a[href]")
+            .mapNotNull { it.absUrl("href").toHttpUrlOrNull() }
+            .firstOrNull { it.host == url.host && it.encodedPath == url.encodedPath && it != url }
+            ?.let { client.get(it, Fetch.DOCUMENT).asJsoup().extractNextJs<ReaderDto>() }
+            ?: throw Exception("Capítulo no disponible, actualiza la lista de capítulos")
+        return reader.pages.mapIndexed { index, image ->
+            Page(index, imageUrl = image)
         }
     }
 }
