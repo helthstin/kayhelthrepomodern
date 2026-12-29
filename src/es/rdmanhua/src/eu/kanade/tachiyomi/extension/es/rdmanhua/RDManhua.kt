@@ -62,7 +62,11 @@ abstract class RDManhua : KeiSource() {
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments[0] != "manga") return null
         val slug = url.pathSegments.getOrNull(1)?.takeIf(String::isNotEmpty) ?: return null
-        return getMangaUpdate(SManga.create().apply { this.url = slug; title = "" }, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        val manga = SManga.create().apply {
+            this.url = slug
+            title = ""
+        }
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
     }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/manga/${manga.url}"
