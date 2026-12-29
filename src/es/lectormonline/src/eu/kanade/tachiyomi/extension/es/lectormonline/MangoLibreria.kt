@@ -27,6 +27,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -149,7 +150,7 @@ abstract class MangoLibreria : KeiSource() {
             title = name
             url = urlPath
             // The data holds direct CDN URLs; the site's own image proxy is gone.
-            thumbnail_url = getStringOrNull("urlCover") ?: getStringOrNull("coverImage")
+            thumbnail_url = (getStringOrNull("urlCover") ?: getStringOrNull("coverImage"))?.let { readerImageUrl(it, baseUrl) }
         }
     }
 
@@ -172,7 +173,7 @@ abstract class MangoLibreria : KeiSource() {
             thumbnail_url = doc.selectFirst("div.relative.mx-auto img")?.attr("abs:src")?.let { url ->
                 // Rendered HTML still wraps covers in the site's (now dead) image proxy.
                 val proxy = "https://mango-proxy-image.zincbaq.workers.dev/?url="
-                if (url.startsWith(proxy)) URLDecoder.decode(url.removePrefix(proxy), "UTF-8") else url
+                readerImageUrl(if (url.startsWith(proxy)) URLDecoder.decode(url.removePrefix(proxy), "UTF-8") else url, baseUrl)
             }
             description = doc.selectFirst("div.mt-6 > p")?.text()
             genre = doc.select("a[href*=\"genres=\"]").joinToString { it.text() }
@@ -208,8 +209,10 @@ abstract class MangoLibreria : KeiSource() {
                 val chapterArr = scanObj.getArrayOrNull("chapters") ?: return@forEach
                 chapterArr.forEach { ch ->
                     val c = ch as? JsonObject ?: return@forEach
-                    val path = c.getStringOrNull("chapterPath") ?: return@forEach
-                    val number = c.getStringOrNull("chapterNumber")
+                    val path = c.getStringOrNull("chapterPath")
+                        ?: c.getIntOrNull("id")?.let { "/comics/$slug/chapters/$it" }
+                        ?: return@forEach
+                    val number = c["chapterNumber"].asText()
                     chapters += SChapter.create().apply {
                         url = path
                         name = "Capítulo ${number ?: "?"}"
@@ -235,7 +238,7 @@ abstract class MangoLibreria : KeiSource() {
         val dataUrl = "$baseUrl$path/__data.json".toHttpUrl().newBuilder()
             .addQueryParameter("x-sveltekit-invalidated", "01")
             .build()
-        val json = client.get(dataUrl, Fetch.XHR).parseAs<JsonObject>()
+        val json = readerData(dataUrl)
         val nodes = json.getArrayOrNull("nodes") ?: return emptyList()
         for (node in nodes) {
             val data = (node as? JsonObject)?.getArrayOrNull("data") ?: continue
@@ -249,10 +252,26 @@ abstract class MangoLibreria : KeiSource() {
                 ?: continue
             if (pages.isEmpty()) continue
             return pages.mapIndexed { index, imageUrl ->
-                Page(index, imageUrl = imageUrl)
+                Page(index, imageUrl = readerImageUrl(imageUrl, baseUrl))
             }
         }
         return emptyList()
+    }
+
+    private suspend fun readerData(url: HttpUrl): JsonObject {
+        val site = baseUrl.toHttpUrl()
+        var current = url
+        repeat(4) {
+            val response = client.get(current, Fetch.XHR).parseAs<JsonObject>()
+            val location = response.getStringOrNull("location") ?: return response
+            val target = site.resolve(location) ?: throw IOException("Capítulo no encontrado")
+            if (target.host != site.host) throw IOException("Redirección no válida")
+            current = target.newBuilder()
+                .addPathSegment("__data.json")
+                .addQueryParameter("x-sveltekit-invalidated", "01")
+                .build()
+        }
+        throw IOException("Demasiadas redirecciones")
     }
 
     private fun parseStatus(text: String?): Int = when {
