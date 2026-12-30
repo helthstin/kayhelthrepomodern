@@ -14,17 +14,16 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParseDate
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import okhttp3.FormBody
+import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MultipartBody
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.time.format.DateTimeFormatter
+import java.io.IOException
+import java.time.format.DateTimeFormatterBuilder
 import java.util.Locale
 
 @Source
@@ -36,7 +35,25 @@ abstract class PlotTwistNoFansub : KeiSource() {
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int) = getMangaList(page, "", "latest3")
+    override suspend fun getLatestUpdates(page: Int): MangasPage {
+        if (page != 1) return MangasPage(emptyList(), false)
+
+        // The home page is ordered by actual chapter releases; the library's latest3 is not.
+        val document = client.get(baseUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).asJsoup()
+        val mangas = document.select("#loop-content .grid-card-container").mapNotNull { card ->
+            val link = card.selectFirst("a.grid-card-image-link[href]") ?: return@mapNotNull null
+            val titleText = link.attr("title").ifBlank { card.selectFirst("h3 a")?.text().orEmpty() }
+            if (titleText.isBlank()) return@mapNotNull null
+            SManga.create().apply {
+                setUrlWithoutDomain(link.absUrl("href"))
+                title = titleText
+                thumbnail_url = link.selectFirst("img")?.imgAttr()
+            }
+        }.distinctBy { it.url }
+
+        // The site's latest chapter section offers no next-page link.
+        return MangasPage(mangas, false)
+    }
 
     // =============================== Search ===============================
 
@@ -100,9 +117,9 @@ abstract class PlotTwistNoFansub : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val doc = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        val doc = client.get(getMangaUrl(manga), Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).asJsoup()
         return SMangaUpdate(
-            parseDetails(doc),
+            if (fetchDetails) parseDetails(doc) else manga,
             if (fetchChapters) parseChapters(doc) else chapters,
         )
     }
@@ -142,70 +159,61 @@ abstract class PlotTwistNoFansub : KeiSource() {
 
     // ============================== Chapters ==============================
     private suspend fun parseChapters(document: Document): List<SChapter> {
-        val mangaId = document.selectFirst("#mn-detail-load-more")?.attr("data-manga")
-            ?: document.selectFirst("script:containsData(mnWpMangaId)")
-                ?.data()
-                ?.let { MANGA_ID_REGEX.find(it)?.groupValues?.get(1) }
-            ?: document.selectFirst("script:containsData(manga_id)")
-                ?.data()
-                ?.let { OLD_MANGA_ID_REGEX.find(it)?.groupValues?.get(1) }
-            ?: throw Exception("No se pudo encontrar el ID del manga")
-
-        // Track URLs already seen to avoid duplicates between the HTML render
-        // and page=1 of the API (both return the same initial batch of chapters).
         val seenUrls = mutableSetOf<String>()
         val chapters = mutableListOf<SChapter>()
 
         fun parseChapterElement(a: Element) {
-            val url = a.attr("abs:href").ifEmpty { a.attr("href") }
-            if (url.isEmpty() || !seenUrls.add(url)) return
-            val num = a.selectFirst(".mn-detail-chapter-name")?.text() ?: ""
-            val extend = a.selectFirst(".mn-detail-chapter-extend")?.text() ?: ""
-            val dateText = a.selectFirst(".mn-detail-chapter-date")?.text()
-                ?.replace(HTML_TAG_REGEX, "") ?: ""
-            chapters.add(
-                SChapter.create().apply {
-                    setUrlWithoutDomain(url)
-                    name = buildString {
-                        append("Capítulo $num")
-                        if (extend.isNotEmpty()) append(" - $extend")
-                    }
-                    date_upload = dateFormat.tryParseDate(dateText)
-                },
-            )
+            val link = a.absUrl("href")
+            if (link.isEmpty()) return
+            val num = a.selectFirst(".mn-detail-chapter-name")?.text().orEmpty()
+            if (num.isBlank()) return
+            val extend = a.selectFirst(".mn-detail-chapter-extend")?.text().orEmpty()
+            val dateText = a.selectFirst(".mn-detail-chapter-date")?.text().orEmpty()
+            val chapter = SChapter.create().apply {
+                setUrlWithoutDomain(link)
+                name = buildString {
+                    append("Capítulo $num")
+                    if (extend.isNotEmpty()) append(" - $extend")
+                }
+                chapter_number = num.toFloatOrNull() ?: -1f
+                date_upload = dateFormat.tryParseDate(dateText)
+            }
+            if (seenUrls.add(chapter.url)) chapters.add(chapter)
         }
 
-        // Chapters rendered directly in the page HTML (first batch, most recent).
-        document.select("a.mn-detail-chapter-item").forEach { parseChapterElement(it) }
+        document.select("#mn-detail-chapter-list a.mn-detail-chapter-item").forEach(::parseChapterElement)
+        val loadMore = document.selectFirst("#mn-detail-load-more") ?: return chapters
+        val mangaId = loadMore.attr("data-manga").takeIf(String::isNotBlank)
+            ?: throw IOException("No se pudo encontrar el ID del manga")
+        var page = loadMore.attr("data-page").toIntOrNull() ?: 1
+        val totalPages = loadMore.attr("data-total").toIntOrNull()
 
-        // Load remaining chapters via AJAX.
-        // The API page numbering starts at 1 and mirrors what the HTML already shows —
-        // seenUrls deduplication ensures we never add the same chapter twice.
-        var page = 1
-        val totalChapters = document.selectFirst(
-            ".mn-detail-stat:has(.chapters) .mn-detail-stat-value",
-        )?.text()?.toIntOrNull() ?: 0
+        // The site's load-more action starts at page 1 (the first additional batch).
+        // Follow has_more rather than silently dropping failed requests.
+        while (true) {
+            val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("action", "plot_load_chapters")
+                .addFormDataPart("manga_id", mangaId)
+                .addFormDataPart("page", page.toString())
+                .build()
+            val response = client.post(
+                "$baseUrl/wp-admin/admin-ajax.php",
+                Fetch.XHR.from(document.location()),
+                form,
+            ).parseAs<ChapterAjaxResponse>()
+            if (!response.success) throw IOException("No se pudo cargar la página $page de capítulos")
 
-        val pages = (totalChapters - chapters.size + CHAPTER_CHUNK - 1) / CHAPTER_CHUNK
+            val previousSize = chapters.size
+            Jsoup.parseBodyFragment(response.data.html, document.location())
+                .select("a.mn-detail-chapter-item")
+                .forEach(::parseChapterElement)
 
-        coroutineScope {
-            (1..pages).map { page ->
-                async {
-                    val form = FormBody.Builder()
-                        .add("action", "plot_load_chapters")
-                        .add("manga_id", mangaId)
-                        .add("page", page.toString())
-                        .build()
-
-                    runCatching {
-                        client.post("$baseUrl/wp-admin/admin-ajax.php", Fetch.DOCUMENT, form)
-                            .parseAs<ChapterAjaxResponse>()
-                            .let { Jsoup.parseBodyFragment(it.data.html, baseUrl) }
-                            .select("a.mn-detail-chapter-item")
-                    }.getOrDefault(emptyList())
-                }
-            }.awaitAll().flatten()
-        }.forEach { parseChapterElement(it) }
+            if (!response.data.hasMore) break
+            if (chapters.size == previousSize || (totalPages != null && page >= totalPages)) {
+                throw IOException("La lista de capítulos está incompleta. Intenta actualizarla de nuevo.")
+            }
+            page++
+        }
 
         return chapters
     }
@@ -240,10 +248,9 @@ abstract class PlotTwistNoFansub : KeiSource() {
     }
 
     companion object {
-        private val CHAPTER_CHUNK = 20
-        private val MANGA_ID_REGEX = Regex("""mnWpMangaId\s*=\s*(\d+)""")
-        private val OLD_MANGA_ID_REGEX = Regex(""""manga_id"\s*:\s*"(\d+)"""")
-        private val HTML_TAG_REGEX = Regex("<[^>]*>")
-        private val dateFormat = DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.forLanguageTag("es"))
+        private val dateFormat = DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("MMMM d, yyyy")
+            .toFormatter(Locale.forLanguageTag("es"))
     }
 }
