@@ -17,25 +17,25 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
+import keiyoushi.utils.JSON_MEDIA_TYPE
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.attrOrNull
-import keiyoushi.utils.decodeHex
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.selectLast
 import keiyoushi.utils.textOrNull
 import keiyoushi.utils.toJsonElement
-import keiyoushi.utils.toJsonRequestBody
 import kotlinx.serialization.json.JsonElement
-import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.io.IOException
 
 @Source
@@ -45,56 +45,16 @@ abstract class OnfMangas :
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(::onfTokenInterceptor)
-        .addInterceptor(::pageRetryInterceptor)
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(::verificationInterceptor)
 
-    // The site's reader retries a failed page with a fresh `retry` parameter, past Cloudflare's stale cached redirect
-    private fun pageRetryInterceptor(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        if (request.url.pathSegments[0] != "reader_image.php") return chain.proceed(request)
-
-        val response = chain.proceed(request)
-        if (response.isSuccessful) return response
+    private fun verificationInterceptor(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        if (response.body.contentType()?.subtype != "html") return response
+        val preview = response.peekBody(8192).string()
+        if (!preview.contains("Verificando", ignoreCase = true)) return response
 
         response.close()
-        val url = request.url.newBuilder()
-            .setQueryParameter("retry", System.currentTimeMillis().toString())
-            .build()
-        return chain.proceed(request.newBuilder().url(url).build())
-    }
-
-    private fun onfTokenInterceptor(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val response = chain.proceed(request)
-
-        if (response.body.contentType()?.subtype != "html") return response
-        if ("Verificando" !in response.peekBody(8192).string()) return response
-
-        val cookieString = solveOnfCheck(response) ?: throw IOException("Failed to solve cookie challenge")
-        val cookie = Cookie.parse(request.url, cookieString)
-        client.cookieJar.saveFromResponse(request.url, listOfNotNull(cookie))
-
-        return chain.proceed(request)
-    }
-
-    private fun solveOnfCheck(response: Response): String? {
-        val document = response.asJsoup()
-        val script = document.selectFirst("script")?.data() ?: throw IOException("Failed to find cookie challenge script")
-
-        return QuickJs.create().use { js ->
-            js.evaluate(
-                """
-            var window = { location: {} };
-            var document = { cookie: null };
-            var location = window.location;
-            var setTimeout = function(fn, _) { fn(); };
-
-            $script
-
-            document.cookie;
-                """.trimIndent(),
-            )?.toString()
-        }
+        throw IOException(CHECK_FAILED)
     }
 
     override val supportsFilterFetching = true
@@ -102,17 +62,17 @@ abstract class OnfMangas :
     private val authorPlaceholders = setOf("Autor Desconocido", "Desconocido", "Sin dato")
 
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val document = client.get("$baseUrl/populares.php", Fetch.DOCUMENT).asJsoup()
-        // The podium lists #2 before #1
-        val entries = document.select("a.pop-podium-card.gold") + document.select("a.pop-podium-card:not(.gold), a.pop-card")
-        val mangas = entries.map { element ->
+        val document = client.get("$baseUrl/populares.php?page=$page", Fetch.DOCUMENT).asJsoup()
+        val mangas = document.select("a.disc-pod-card, a.disc-card").mapNotNull { element ->
+            val titleText = element.selectFirst(".disc-pod-name, .disc-card-title")?.text() ?: return@mapNotNull null
             SManga.create().apply {
-                title = element.selectFirst(".pop-podium-name, .pop-name")!!.text()
-                setUrlWithoutDomain(element.attr("abs:href"))
-                thumbnail_url = element.selectFirst("img")?.attrOrNull("abs:src")
+                title = titleText
+                setUrlWithoutDomain(element.absUrl("href"))
+                thumbnail_url = element.selectFirst("img")?.largestCover()
             }
         }
-        return MangasPage(mangas, false)
+        val hasNextPage = document.selectFirst(".disc-pagination a[rel=next]") != null
+        return MangasPage(mangas, hasNextPage)
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
@@ -132,11 +92,16 @@ abstract class OnfMangas :
             SManga.create().apply {
                 title = element.selectFirst(".manga-title")!!.text()
                 setUrlWithoutDomain(element.selectFirst("a")!!.attr("abs:href"))
-                thumbnail_url = element.selectFirst(".card-cover img")?.attrOrNull("abs:src")
+                thumbnail_url = element.selectFirst(".card-cover img")?.largestCover()
             }
         }
         val hasNextPage = document.selectFirst(".pagination a.page-btn:contains(Siguiente)") != null
         return MangasPage(mangas, hasNextPage)
+    }
+
+    private fun Element.largestCover(): String? {
+        val source = attr("srcset").substringAfterLast(", ").substringBefore(" ").ifBlank { absUrl("src") }
+        return baseUrl.toHttpUrl().resolve(source)?.toString()
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -157,21 +122,23 @@ abstract class OnfMangas :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
-        return SMangaUpdate(parseMangaDetails(document), parseChapterList(document))
+        return SMangaUpdate(
+            if (fetchDetails) parseMangaDetails(document).apply { url = manga.url } else manga,
+            if (fetchChapters) parseChapterList(document) else chapters,
+        )
     }
 
     private fun parseMangaDetails(document: Document): SManga = SManga.create().apply {
         title = document.selectFirst(".manga-title")!!.text()
         author = document.selectFirst(".author-link")?.textOrNull()?.takeUnless { it in authorPlaceholders }
-        description = listOfNotNull(
-            document.selectFirst(".manga-description")?.textOrNull()?.takeUnless { it == "Información no completada" },
-            document.select(".onf-alt-desktop .mal-alt-titulo").eachText().ifEmpty { null }
-                ?.joinToString("\n", prefix = "**Nombres alternativos:**\n") { "- $it" },
-        ).joinToString("\n\n").ifEmpty { null }
+        description = MarkdownDescription.Builder()
+            .description(document.selectFirst(".manga-description")?.textOrNull()?.takeUnless { it == "Información no completada" })
+            .altTitles(document.select(".onf-alt-desktop .mal-alt-titulo").eachText(), "Nombres alternativos")
+            .build()
         genre = document.select(".genre-tag").eachText().joinToString().ifEmpty { null }
         thumbnail_url = document.selectFirst(".manga-poster")?.attrOrNull("abs:src")
 
-        val statusText = document.selectLast(".manga-meta span")?.text().orEmpty().lowercase()
+        val statusText = document.selectFirst(".manga-status-pill")?.text().orEmpty().lowercase()
         status = when {
             "emisión" in statusText -> SManga.ONGOING
             "finalizado" in statusText -> SManga.COMPLETED
@@ -180,10 +147,14 @@ abstract class OnfMangas :
     }
 
     private fun parseChapterList(document: Document): List<SChapter> {
-        val json = document.decodeHexVariable("_hex") ?: return emptyList()
+        val chapters = (document.selectFirst("script:containsData(const chaptersData =)")?.data() ?: throw IOException("No se encontró la lista de capítulos. Comprueba la web."))
+            .substringAfter("const chaptersData = ")
+            .substringBefore("\n")
+            .trim()
+            .removeSuffix(";")
         val onePerGroup = preferences.getBoolean(PREF_ONE_PER_GROUP, false)
 
-        return json.parseAs<List<ChapterDto>>()
+        return chapters.parseAs<List<ChapterDto>>()
             .sortedWith(compareByDescending<ChapterDto> { it.numberFloat }.thenByDescending { it.date })
             .flatMap { it.toSChapters(onePerGroup) }
     }
@@ -191,17 +162,41 @@ abstract class OnfMangas :
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = getChapterUrl(chapter)
         val document = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
-        val access = document.selectFirst("#viewerContainer[data-reader-access]")!!.attr("data-reader-access")
-        return client.post("$baseUrl/reader_pages.php", Fetch.XHR.from(chapterUrl), ReaderPagesRequest(access).toJsonRequestBody())
+        val script = document.selectFirst("script:containsData(/reader_pages.php)")?.data() ?: throw IOException("El lector no está disponible. Abre el capítulo en WebView.")
+        val body = readerPagesBody(script) ?: return emptyList()
+        return client.post("$baseUrl/reader_pages.php", Fetch.XHR.from(chapterUrl), body.toRequestBody(JSON_MEDIA_TYPE))
             .parseAs<ReaderPagesResponse>()
             .pages
             .mapIndexed { index, dto -> dto.toPage(index, document.location()) }
     }
 
-    // The site's image proxy answers 403 without the chapter page as Referer
-    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
-        .fetch(imageFetch.from(page.url))
-        .build()
+    // The reader script's own request body for its page list, null when the chapter has no pages
+    private fun readerPagesBody(script: String): String? = QuickJs.create().use { js ->
+        js.evaluate(
+            """
+            var body;
+            var window = {};
+            var fetch = function(url, options) {
+                if (url.indexOf('/reader_pages.php') !== -1) body = options.body;
+                return { then: function() { return this; } };
+            };
+
+            $script
+
+            body;
+            """.trimIndent(),
+        ) as String?
+    }
+
+    override fun getImageRequest(page: Page): Request {
+        val url = page.imageUrl!!.toHttpUrl()
+        val chapterUrl = page.url.toHttpUrl()
+        return if (url.host == chapterUrl.host) {
+            Request.Builder().url(url).headers(headers).fetch(Fetch.IMAGE.from(chapterUrl)).build()
+        } else {
+            Request.Builder().url(url).headers(headersBuilder().removeAll("Referer").build()).fetch(Fetch.IMAGE).build()
+        }
+    }
 
     override suspend fun fetchFilterData(): JsonElement {
         val document = client.get("$baseUrl/mangas.php", Fetch.DOCUMENT).asJsoup()
@@ -226,14 +221,8 @@ abstract class OnfMangas :
         }.also(screen::addPreference)
     }
 
-    private fun Document.decodeHexVariable(name: String): String? = selectFirst("script:containsData(const $name =)")
-        ?.data()
-        ?.substringAfter("const $name = \"")
-        ?.substringBefore("\";")
-        ?.decodeHex()
-        ?.decodeToString()
-
     companion object {
         private const val PREF_ONE_PER_GROUP = "one_version_per_group"
+        private const val CHECK_FAILED = "ONF Mangas requiere su verificación. Abre WebView y utiliza el acceso normal de la web."
     }
 }
