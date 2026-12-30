@@ -72,7 +72,10 @@ abstract class SpnManga : KeiSource() {
                 date_upload = DateTimeFormatter.ISO_LOCAL_DATE.tryParseDate(row.selectFirst("time")?.attr("datetime"))
             }
         }
-        return SMangaUpdate(mangaDetailsParse(document), chapterList)
+        return SMangaUpdate(
+            if (fetchDetails) mangaDetailsParse(document).apply { url = manga.url } else manga,
+            if (fetchChapters) chapterList else chapters,
+        )
     }
 
     private fun mangaDetailsParse(document: Document) = SManga.create().apply {
@@ -99,9 +102,8 @@ abstract class SpnManga : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        return document.select("img[data-index]").mapIndexed { index, img ->
-            Page(index, imageUrl = img.absUrl("src"))
-        }
+        return document.select("img[data-index]").mapNotNull { img -> img.absUrl("src").takeIf(String::isNotBlank) }
+            .mapIndexed { index, url -> Page(index, imageUrl = url) }
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(

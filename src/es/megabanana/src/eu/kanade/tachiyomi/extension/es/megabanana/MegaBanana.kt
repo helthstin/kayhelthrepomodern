@@ -33,6 +33,8 @@ abstract class MegaBanana : KeiSource() {
 
     override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(page, "", FilterList())
 
+    override fun getHomeUrl() = "$baseUrl/megabanana-home/"
+
     override val supportsLatest = false
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
@@ -155,7 +157,7 @@ abstract class MegaBanana : KeiSource() {
     override fun getFilterList(data: JsonElement?): FilterList {
         val categories = data?.parseAs<List<CategoryDto>>() ?: return FilterList()
         // The site's "Cómics" menu: the comics category and its subcategories
-        val comics = categories.first { it.slug == "comics" }
+        val comics = categories.firstOrNull { it.slug == "comics" } ?: return FilterList()
         val options = listOf("Todas" to "") +
             categories.filter { it.id == comics.id || it.parent == comics.id }.map { it.name to it.slug }
         return FilterList(CategoryFilter(options))
